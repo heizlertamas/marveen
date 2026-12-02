@@ -13,7 +13,8 @@ import {
 import { logger } from '../../logger.js'
 import { readBody, readBodyOrRefuse, json } from '../http-helpers.js'
 import { approvalGranteeOf, approvalNotGrantedReason, identityDenialBody } from '../auth-gate.js'
-import { ownerAlertChatOverride, resolveOwnerChatId } from '../../owner-chat.js'
+import { ownerAlertChatOverride, resolveOwnerChatId, channelDmAllowlist } from '../../owner-chat.js'
+import { findEvidenceChatId, readEvidenceLines } from '../write-evidence.js'
 import { sendOwnerMessage, sendOwnerSlackDm, slackTargetFor, noticeTargetDrift } from '../../notify.js'
 import { getEffectiveSettingValue } from '../../settings-store.js'
 import { mainBotToken, ownerDmVerdict, SLACK_CHUNK } from '../../slack-notify.js'
@@ -343,19 +344,28 @@ function notifyOwner(approval: Approval, chatApprovedMessageId: number | string 
     // provider goes through sendOwnerMessage, which resolves provider, token
     // and owner chat the same way every other owner message does.
     if (CHANNEL_PROVIDER === 'telegram' && TELEGRAM_BOT_TOKEN) {
+      // MEGBIZO1202: a request whose origin the server could PROVE is asked of the person whose
+      // instruction set it off, not of the configured owner. Deliberately not a copy to both: the
+      // operator's decision (2026-12-02) was that the question belongs to whoever gave the
+      // instruction, "and certainly not to me". The owner keeps every other route to it -- the
+      // dashboard list, /approvals, and the main agent's own queue below.
+      // The informative after-the-fact notice ("the owner already approved this in chat") is about
+      // the OWNER's own act, so it stays on the owner chat even on a routed request.
       const ownerChat = ownerAlertChatOverride('telegram') ?? resolveOwnerChatId()
-      if (!ownerChat) {
+      const target = !informative && approval.origin_chat_id ? approval.origin_chat_id : ownerChat
+      if (!target) {
         logger.warn({ approvalId: approval.id, informative }, 'approval owner notification suppressed: no owner chat')
         if (!informative) fallbackInBand(approval, 'no-owner-chat')
         return
       }
+      const routed = target !== ownerChat
       try {
-        const messageId = await sendTelegramMessage(TELEGRAM_BOT_TOKEN, ownerChat, text)
+        const messageId = await sendTelegramMessage(TELEGRAM_BOT_TOKEN, target, text)
         if (!informative && messageId != null) setApprovalTelegramMessageId(approval.id, messageId)
         delivered()
-        logger.info({ approvalId: approval.id, messageId, informative }, 'approval owner notification sent')
+        logger.info({ approvalId: approval.id, messageId, informative, routed }, 'approval owner notification sent')
       } catch (err) {
-        logger.warn({ err, approvalId: approval.id, informative }, 'approval owner notification FAILED -- the request is only visible on the dashboard')
+        logger.warn({ err, approvalId: approval.id, informative, routed }, 'approval owner notification FAILED -- the request is only visible on the dashboard')
         if (!informative) fallbackInBand(approval, 'send-failed')
       }
       return
@@ -585,7 +595,7 @@ export async function tryHandleApprovals(ctx: RouteContext): Promise<boolean> {
 
   // POST /api/approvals -- create new approval request
   if (path === '/api/approvals' && method === 'POST') {
-    let body: { agent_id?: unknown; category?: unknown; action_description?: unknown; action_payload?: unknown; timeout_seconds?: unknown; content_hash?: unknown; owner_approved_message_id?: unknown; for_agent?: unknown }
+    let body: { agent_id?: unknown; category?: unknown; action_description?: unknown; action_payload?: unknown; timeout_seconds?: unknown; content_hash?: unknown; owner_approved_message_id?: unknown; for_agent?: unknown; origin_message_id?: unknown }
     try {
       body = JSON.parse((await readBody(req)).toString())
     } catch {
@@ -593,7 +603,7 @@ export async function tryHandleApprovals(ctx: RouteContext): Promise<boolean> {
       return true
     }
 
-    const { agent_id, category, action_description, action_payload, timeout_seconds, content_hash, owner_approved_message_id, for_agent } = body
+    const { agent_id, category, action_description, action_payload, timeout_seconds, content_hash, owner_approved_message_id, for_agent, origin_message_id } = body
     if (typeof agent_id !== 'string' || !agent_id.trim()) {
       json(res, { error: 'agent_id is required' }, 400)
       return true
@@ -683,6 +693,43 @@ export async function tryHandleApprovals(ctx: RouteContext): Promise<boolean> {
       chatApprovedMessageId = owner_approved_message_id as number | string
     }
 
+    // MEGBIZO1202: who is this question FOR? The asking agent names the inbound message its
+    // instruction arrived in; the SERVER decides which chat that was. On an install that serves
+    // several people the single configured owner chat is the wrong address for a request filed on
+    // someone else's instruction: the owner is asked about a letter they never ordered, and the
+    // person who did order it never sees the question (measured 2026-12-02, Profil-Copy install).
+    //
+    // The agent's claim is a REFERENCE, not the answer. It cannot name a chat, only a message, and
+    // the chat comes from the channel plugin's own inbound-evidence log -- the one file only a real
+    // channel update reaches (write-evidence.ts holds the same rule for owner write commands). On top
+    // of that the resolved chat must be on the channel's DM allowlist, so a log line alone cannot
+    // steer a question into a chat this install does not even accept messages from.
+    //
+    // An id that resolves to nothing is NOT an error: the request is filed and asked exactly as
+    // before, of the configured owner. Refusing here would turn a routing nicety into an outage on
+    // the one path that holds letters back, and the fallback asks a HUMAN either way.
+    let originChatId: string | null = null
+    let originMessageId: string | null = null
+    if (origin_message_id !== undefined && origin_message_id !== null) {
+      const okInt = typeof origin_message_id === 'number' && Number.isSafeInteger(origin_message_id) && origin_message_id > 0
+      const okStr = typeof origin_message_id === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(origin_message_id)
+      if (!okInt && !okStr) {
+        json(res, { error: 'origin_message_id must be the inbound message the instruction arrived in (a positive integer, or an id string of 1-64 [A-Za-z0-9._:-] characters) if provided' }, 400)
+        return true
+      }
+      const asked = String(origin_message_id)
+      // The evidence log is the Telegram plugin's file; another provider has no such record, so
+      // there is nothing to resolve against and the request keeps the owner route.
+      const resolved = CHANNEL_PROVIDER === 'telegram' ? findEvidenceChatId(readEvidenceLines(), asked, Date.now()) : null
+      if (resolved && channelDmAllowlist().has(resolved)) {
+        originChatId = resolved
+        originMessageId = asked
+      } else {
+        logger.info({ agent_id, category, origin_message_id: asked, resolved, provider: CHANNEL_PROVIDER },
+          'approval origin not resolved -- the request is asked of the configured owner, as before')
+      }
+    }
+
     const id = randomUUID()
     const timeout_at = computeTimeoutAt(category, timeout_seconds)
     let approval = createApproval({
@@ -694,6 +741,8 @@ export async function tryHandleApprovals(ctx: RouteContext): Promise<boolean> {
       timeout_at,
       content_hash: typeof content_hash === 'string' ? content_hash : null,
       for_agent: forAgent,
+      origin_chat_id: originChatId,
+      origin_message_id: originMessageId,
     })
     if (chatApprovedMessageId != null) {
       // Same resolve path as PATCH, so the row is indistinguishable from a
@@ -705,7 +754,7 @@ export async function tryHandleApprovals(ctx: RouteContext): Promise<boolean> {
 
     notifyOwner(approval, chatApprovedMessageId)
     notifyMainAgent(approval)
-    logger.info({ id, agent_id, category, chatApprovedMessageId, forAgent }, chatApprovedMessageId != null ? 'Approval created as already approved in chat' : 'Approval request created')
+    logger.info({ id, agent_id, category, chatApprovedMessageId, forAgent, originChatId, originMessageId }, chatApprovedMessageId != null ? 'Approval created as already approved in chat' : 'Approval request created')
     json(res, approval, 201)
     return true
   }

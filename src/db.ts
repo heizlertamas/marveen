@@ -1863,6 +1863,20 @@ export function initDatabase(dbPathOverride?: string): void {
   // only; never updated. NULL (every older row) = no grant: the filer's own
   // token, and the main token, behave as before.
   try { db.exec('ALTER TABLE approvals ADD COLUMN for_agent TEXT') } catch { /* already exists */ }
+  // MEGBIZO1202: the PERSON whose instruction set this request off, when the server could prove one.
+  // Until these columns existed, a request only ever named the asking AGENT (agent_id), so the ask
+  // went to the single configured owner chat (owner-chat.ts) even on an install that serves several
+  // people: the owner of the machine was asked to approve a letter written on someone else's
+  // instruction, and that someone never saw the question. Measured 2026-12-02 on the Profil-Copy
+  // install, where the operator's answer was "the approval belongs to whoever gave the instruction".
+  //
+  // origin_chat_id is written by the SERVER from the channel plugin's own inbound-evidence log, never
+  // from what the asking agent claims (write-evidence.ts holds the same rule for owner write commands:
+  // the prompt text is not evidence, the plugin's log is). origin_message_id is kept for the audit, so
+  // a row says WHICH inbound message the routing was resolved from. NULL on every older row and on
+  // every request with no provable origin: those behave exactly as before.
+  try { db.exec('ALTER TABLE approvals ADD COLUMN origin_chat_id TEXT') } catch { /* already exists */ }
+  try { db.exec('ALTER TABLE approvals ADD COLUMN origin_message_id TEXT') } catch { /* already exists */ }
   // APPROVALSLACK1030 (2): the request as it was posted into the owner's Slack DM, for the server's own reaction check.
   // The owner id is a SNAPSHOT taken at posting (a later change of SLACK_OWNER_USER_ID does not move an open request);
   // text_sha256 is over the exact posted text; decided_at closes the row once (a later reaction change only logs).
@@ -8446,6 +8460,12 @@ export interface Approval {
   // The sub-agent allowed to consume this row with its own token; NULL = none.
   // Optional in the type only, like consumed_by above.
   for_agent?: string | null
+  /** MEGBIZO1202: the chat of the person whose instruction set this request off, as the SERVER
+   *  resolved it from the channel plugin's inbound-evidence log; NULL = none proven, the ask goes to
+   *  the configured owner chat as before. Optional in the type only, like consumed_by above. */
+  origin_chat_id?: string | null
+  /** The inbound message the origin was resolved from, for the audit; NULL whenever origin_chat_id is. */
+  origin_message_id?: string | null
   /** Unix seconds when the owner notification actually left for the channel,
    *  or null when it never did (suppressed, failed, or not yet sent).
    *  Optional in the type only, like consumed_by above. */
@@ -8461,11 +8481,15 @@ export function createApproval(params: {
   timeout_at?: number | null
   content_hash?: string | null
   for_agent?: string | null
+  // MEGBIZO1202: both are resolved by the caller's SERVER-side origin check (routes/approvals.ts),
+  // never taken from the asking agent's own words. Pass neither, and the row behaves as before.
+  origin_chat_id?: string | null
+  origin_message_id?: string | null
 }): Approval {
   const now = Math.floor(Date.now() / 1000)
   db.prepare(`
-    INSERT INTO approvals (id, agent_id, category, action_description, action_payload, timeout_at, requested_at, content_hash, for_agent)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO approvals (id, agent_id, category, action_description, action_payload, timeout_at, requested_at, content_hash, for_agent, origin_chat_id, origin_message_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     params.id,
     params.agent_id,
@@ -8476,6 +8500,8 @@ export function createApproval(params: {
     now,
     params.content_hash ?? null,
     params.for_agent ?? null,
+    params.origin_chat_id ?? null,
+    params.origin_message_id ?? null,
   )
   return {
     id: params.id,
@@ -8494,6 +8520,8 @@ export function createApproval(params: {
     content_hash: params.content_hash ?? null,
     consumed_at: null,
     for_agent: params.for_agent ?? null,
+    origin_chat_id: params.origin_chat_id ?? null,
+    origin_message_id: params.origin_message_id ?? null,
     notified_at: null,
   }
 }

@@ -226,6 +226,33 @@ export function soleDmOwner(raw: Record<string, unknown> | null): AlertOwnerChat
   return { chatId: null, reason: `no owner chat: .env placeholder/empty and access.json has ${entries.size} DM entries, refusing to guess` }
 }
 
+/**
+ * MEGBIZO1202: the DM ids this install's channel accepts inbound from, as a Set of strings.
+ *
+ * The same `allowFrom` list, read the same way as soleDmOwner above: group and channel ids (a leading
+ * "-") are not people and are never returned, and the installer placeholders are dropped by
+ * normalizeChatId. An unreadable or absent access.json gives an EMPTY set, which is the safe answer
+ * here: the only caller refuses to route anywhere when the chat is not in the set.
+ */
+export function channelDmAllowlist(
+  readAccessFile: (path: string) => string = (p) => readFileSync(p, 'utf-8'),
+  provider: ChannelProviderType = 'telegram',
+): Set<string> {
+  const out = new Set<string>()
+  let raw: Record<string, unknown>
+  try {
+    raw = JSON.parse(readAccessFile(join(channelStateDir(provider), 'access.json'))) as Record<string, unknown>
+  } catch {
+    return out
+  }
+  if (!Array.isArray(raw.allowFrom)) return out
+  for (const entry of raw.allowFrom) {
+    const id = normalizeChatId(typeof entry === 'number' ? String(entry) : typeof entry === 'string' ? entry : '')
+    if (id && !id.startsWith('-')) out.add(id)
+  }
+  return out
+}
+
 // ---------------------------------------------------------------- OWNER_ALERT_CHAT_ID (ISSUE2556X, marveen#2556)
 //
 // The owner names the chat their alerts go to on the dashboard's settings page (an overrides-only registry key: a

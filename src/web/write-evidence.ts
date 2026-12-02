@@ -71,6 +71,35 @@ export function findEvidence(lines: string[], chatId: string, messageId: string)
   return found
 }
 
+/**
+ * MEGBIZO1202: the CHAT one inbound message came from, read out of the same plugin log, or null.
+ *
+ * Used to route an approval request back to the person whose instruction set it off
+ * (routes/approvals.ts). Three deliberate differences from checkWriteEvidence above:
+ *   - it takes no chat id. The caller is ASKING which chat the message was in; a caller that already
+ *     knew would not need this. The answer therefore comes from the plugin's log and nowhere else.
+ *   - it never claims the message. A claim is one-shot and belongs to the write commands: resolving
+ *     where to ask a question must not burn the evidence a later /approve_ needs.
+ *   - it does not compare any text. There is no text to compare against: the instruction and the
+ *     request are two different things, and an agent paraphrases freely between them.
+ * The age window is the same as a write's, because a stale id must not be able to steer today's
+ * question into a chat the person wrote in last week.
+ */
+export function findEvidenceChatId(lines: string[], messageId: string, now: number): string | null {
+  let found: string | null = null
+  for (const line of lines) {
+    if (!line.includes(messageId)) continue
+    let r: Partial<EvidenceRecord>
+    try { r = JSON.parse(line) as Partial<EvidenceRecord> } catch { continue }
+    if (String(r.message_id) !== messageId) continue
+    if (typeof r.chat_id !== 'string' && typeof r.chat_id !== 'number') continue
+    if (typeof r.at !== 'number') continue
+    if (now - r.at > EVIDENCE_WINDOW_MS || r.at - now > 60_000) continue
+    found = String(r.chat_id)
+  }
+  return found
+}
+
 /** The plugin's log, current file after the rotated one; [] when absent. */
 export function readEvidenceLines(stateDir: string = channelStateDir('telegram')): string[] {
   const out: string[] = []
