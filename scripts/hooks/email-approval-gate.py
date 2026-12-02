@@ -1967,6 +1967,16 @@ def main():
          "Jovahagyas kerese: POST /api/approvals a sajat agent_id-ddal, "
          'category="email_send", content_hash=a fenti horgony, action_description='
          "az olvashato osszefoglalo (cimzett + targy + torzs eleje).\n"
+         # MEGBIZO1202: whose question is this? On an install serving several people the single
+         # configured owner chat is the wrong address for a letter written on someone else's
+         # instruction. The agent names the INBOUND MESSAGE the instruction arrived in; the server
+         # resolves which chat that was from the channel plugin's own log and routes the ask there.
+         # It cannot name a chat, and a message that does not resolve simply keeps the owner route,
+         # so adding the field can never make a send go out less supervised.
+         "origin_message_id=annak a bejovo uzenetnek az azonositoja, AMELYIK AZ UTASITAST "
+         "hozta (a <channel ... message_id=\"...\"> ertek). Ettol a kerdes ahhoz megy vissza, "
+         "aki a levelet kerte, nem a gep gazdajahoz. Chatet NE adj meg: a szerver oldja fel a "
+         "csatorna naplojabol, es ha nem talalja, a keres a gazdahoz megy, mint eddig.\n"
          "Jovahagyas UTAN PONTOSAN ugyanezt a hivast kuldd ujra -- a horgony csak "
          "byte-azonos levelre egyezik, es a jovahagyas egyszer hasznalhato, "
          f"{WINDOW_S // 60} percig ervenyes.\n"

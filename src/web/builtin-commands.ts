@@ -546,6 +546,59 @@ function approvalDecisionByTag(prefix: string, action: 'approve' | 'reject', now
   return decidedText(a, action)
 }
 
+// ---- MEGBIZO1202: the decision of the person whose instruction it was -------
+//
+// Every command runs from the OWNER's chat only (routes/commands.ts). That is right for all of them
+// but one case: a request the server itself routed to someone else (origin_chat_id, routes/
+// approvals.ts). Telling that person the question and then refusing their answer is worse than not
+// telling them -- the letter waits for a click from someone who never ordered it.
+//
+// So this opens ONE narrow door, and the narrowness is the whole design:
+//   - one request only, named by its own id prefix. Never a list index: the asker holds no list, and
+//     a stale list could otherwise decide a different letter.
+//   - that request must still be PENDING and must carry THIS chat as its origin. A request routed to
+//     someone else, or never routed at all, is not matched here, and the caller then answers exactly
+//     as before (not-owner, silently). The owner's own requests are untouched by this path.
+//   - the caller still needs the channel plugin's inbound evidence for the very message (the caller
+//     checks it), the same proof the owner's own write commands need. An agent holding the shared
+//     bearer token cannot forge it.
+//   - nothing else opens. Not /model, not /board, not even the typed `/approvals <n> approve` form:
+//     the typed form carries a list index, and the list belongs to the owner.
+// The decision is recorded as `origin:<chat>`, not as the owner, so the audit never shows the owner
+// deciding something they never saw.
+
+/** The pending request this chat may decide with `prefix`, or null. Pure lookup: it changes nothing,
+ *  so a caller may run it BEFORE spending the one-shot inbound evidence. */
+export function routedApprovalMatch(prefix: string, chatId: string, now = Date.now()): Approval | null {
+  if (!/^[0-9a-z]{4,16}$/.test(prefix) || !chatId) return null
+  const nowSec = Math.floor(now / 1000)
+  const hits = listApprovals({ status: 'pending', limit: 50 })
+    .filter(a => a.origin_chat_id === chatId && a.id.toLowerCase().startsWith(prefix))
+  // An ambiguous prefix decides nothing here either: with two matches the right answer is to name
+  // them, which this function cannot do -- so it matches nothing and the caller stays silent. The
+  // person can ask the owner, who sees both on the dashboard.
+  if (hits.length !== 1) return null
+  const a = hits[0]
+  if (a.timeout_at !== null && a.timeout_at <= nowSec) return null
+  return a
+}
+
+/** Decide a request this chat was routed (routedApprovalMatch returned it), and answer in words. */
+export function routedApprovalDecisionText(a: Approval, action: 'approve' | 'reject', chatId: string, now = Date.now()): string {
+  const nowSec = Math.floor(now / 1000)
+  if (a.timeout_at !== null && a.timeout_at <= nowSec) {
+    return [
+      'Ennek a kérésnek az ablaka közben lejárt, ezért nem döntöttem rajta.',
+      'A kérő ágens újra tudja kérni; szólj neki.',
+    ].join('\n')
+  }
+  const ok = resolveApproval(a.id, action === 'approve' ? 'approved' : 'rejected', `origin:${chatId}`)
+  if (!ok) {
+    return 'Nem sikerült: ezen a kérésen közben más döntés született.'
+  }
+  return decidedText(a, action)
+}
+
 // Read-only: never changes the approval's state.
 export function approvalDetailText(n: number, now = Date.now()): string {
   const list = listApprovals({ status: 'pending', limit: 50 })

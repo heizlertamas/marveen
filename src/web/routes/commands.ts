@@ -26,6 +26,7 @@ import { json, readBody } from '../http-helpers.js'
 import { parseCommand, resolveCommand, dispatchCommand, botCommandList, isHelpRequest, hasCommand, type DispatchOutcome } from '../commands.js'
 import { resolveOwnerIdentity, readDiscordOwnerSetting, DISCORD_USER_ID_RX, OWNER_UNSET_REPLY, type OwnerIdentity } from '../../owner-identity.js'
 import { checkWriteEvidence, WRITE_EVIDENCE_REPLY, type WriteEvidenceCheck } from '../write-evidence.js'
+import { routedApprovalMatch, routedApprovalDecisionText } from '../builtin-commands.js'
 import { onMainTurnEnded } from '../main-model.js'
 import { logger } from '../../logger.js'
 import type { RouteContext } from './types.js'
@@ -101,6 +102,25 @@ export function ownerUnsetResult(text: string, identity: OwnerIdentity): Dispatc
 
 export const FORWARDED_REPLY = (name: string) => `Továbbított üzenetből nem futtatok parancsot: /${name}. Ha kell, írd be magad.`
 
+/**
+ * MEGBIZO1202: the ONE command shape a chat other than the owner's may run, and only on a request
+ * the server itself routed to that chat (routedApprovalMatch).
+ *
+ * It recognises the one-tap decision alone: `/approve_<prefix>` and `/reject_<prefix>`, which
+ * parseCommand turns into `approvals` with the `id:<prefix>` sentinel first argument. The TYPED form
+ * (`/approvals <n> approve <token>`) is deliberately NOT recognised: it addresses a request by list
+ * position, and the pending list is the owner's view of every agent's requests, not this person's.
+ * Returning null means "not this door", and the caller then behaves exactly as it did before.
+ */
+export function parseRoutedDecision(parsed: { name: string; args: string[] }): { prefix: string; action: 'approve' | 'reject' } | null {
+  if (parsed.name !== 'approvals' || parsed.args.length !== 2) return null
+  const tagged = /^id:([0-9a-z]{4,16})$/.exec((parsed.args[0] ?? '').toLowerCase())
+  if (!tagged) return null
+  const action = (parsed.args[1] ?? '').toLowerCase()
+  if (action !== 'approve' && action !== 'reject') return null
+  return { prefix: tagged[1], action }
+}
+
 // `messageId` / `evidence`: a WRITE runs only with evidence that the owner's
 // chat really sent this message (write-evidence.ts). Checked where the write
 // would run -- after the sub-agent refusal and the deferral, so the hook's
@@ -119,7 +139,38 @@ export async function dispatchForChat(
     return { handled: false, outcome: parsed ? 'unknown' : 'not-command', replies: [] }
   }
   if (!ownerChatId || chatId !== ownerChatId) {
-    return { handled: false, outcome: 'not-owner', replies: [] }
+    // MEGBIZO1202: the one exception, kept as tight as it can be. A request the SERVER routed to
+    // this chat (because this is the person whose instruction set it off) may be decided from here,
+    // and nothing else may. The lookup runs FIRST and changes nothing, so a chat that has no such
+    // request spends no evidence and gets the same silence as before.
+    const routed = parseRoutedDecision(parsed)
+    const match = routed ? routedApprovalMatch(routed.prefix, chatId, now) : null
+    if (!routed || !match) {
+      return { handled: false, outcome: 'not-owner', replies: [] }
+    }
+    if (forwarded) {
+      return { handled: true, outcome: 'forwarded-refused', replies: [FORWARDED_REPLY(spec.name)] }
+    }
+    // A sub-agent session must not decide for a person any more than it may run the owner's writes.
+    if (!mainSession) {
+      return {
+        handled: true,
+        outcome: 'sub-agent-write-refused',
+        replies: [`/${spec.name} csak a fő chatből írható; ez a parancs mást állítana, és ez a session nem a fő session.`],
+      }
+    }
+    if (deferWrites) {
+      return { handled: true, outcome: 'deferred', replies: [] }
+    }
+    const v = evidence({ chatId, messageId, text, now })
+    if (!v.ok) {
+      logger.warn({ command: spec.name, messageId, reason: v.reason, routed: true },
+        'commands: routed approval decision refused, no inbound evidence for the message')
+      return { handled: true, outcome: 'write-evidence-refused', replies: [WRITE_EVIDENCE_REPLY(spec.name, v.reason)] }
+    }
+    logger.info({ approvalId: match.id, action: routed.action, category: match.category },
+      'commands: approval decided by the chat its instruction came from')
+    return { handled: true, outcome: 'ran', replies: [routedApprovalDecisionText(match, routed.action, chatId, now)] }
   }
   if (forwarded) {
     return { handled: true, outcome: 'forwarded-refused', replies: [FORWARDED_REPLY(spec.name)] }
